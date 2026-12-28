@@ -82,9 +82,9 @@ registry! {
 
     scope(Request) [
         provide(|Inject(tx)| async move { Ok(AddUser::new(tx)) }),
-        provide(|Inject(users)| async move { Ok(GetUserById::new(users)) }),
-        provide(|Inject(users)| async move { Ok(GetUserByUsername::new(users)) }),
-        provide(|Inject(users)| async move { Ok(GetUsers::new(users)) }),
+        provide(|Inject(user_reader)| async move { Ok(GetUserById::new(user_reader)) }),
+        provide(|Inject(user_reader)| async move { Ok(GetUserByUsername::new(user_reader)) }),
+        provide(|Inject(user_reader)| async move { Ok(GetUsers::new(user_reader)) }),
         provide(|Inject(tx)| async move { Ok(DeleteUserById::new(tx)) }),
     ],
 }

@@ -24,15 +24,15 @@ pub struct AddUser {
 }
 
 pub struct GetUserById {
-    users: Arc<Box<dyn UserReader>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUserByUsername {
-    users: Arc<Box<dyn UserReader>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUsers {
-    users: Arc<Box<dyn UserReader>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct DeleteUserById {
@@ -46,20 +46,20 @@ impl AddUser {
 }
 
 impl GetUserById {
-    pub const fn new(users: Arc<Box<dyn UserReader>>) -> Self {
-        Self { users }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
 impl GetUserByUsername {
-    pub const fn new(users: Arc<Box<dyn UserReader>>) -> Self {
-        Self { users }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
 impl GetUsers {
-    pub const fn new(users: Arc<Box<dyn UserReader>>) -> Self {
-        Self { users }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
@@ -109,7 +109,7 @@ impl Interactor<Uuid> for GetUserById {
 
     #[instrument(skip_all)]
     async fn execute(self, id: Uuid) -> Result<Self::Output, Self::Err> {
-        let user = self.users.get_by_id(id).await?;
+        let user = self.user_reader.get_by_id(id).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -122,7 +122,7 @@ impl Interactor<String> for GetUserByUsername {
 
     #[instrument(skip_all)]
     async fn execute(self, username: String) -> Result<Self::Output, Self::Err> {
-        let user = self.users.get_by_username(username).await?;
+        let user = self.user_reader.get_by_username(username).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -138,7 +138,7 @@ impl Interactor<GetUsersInput> for GetUsers {
         self,
         GetUsersInput { pagination }: GetUsersInput,
     ) -> Result<Self::Output, Self::Err> {
-        let users = self.users.get_all(pagination).await?;
+        let users = self.user_reader.get_all(pagination).await?;
         info!(count = %users.len(), "Users received");
 
         Ok(users)
