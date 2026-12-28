@@ -1,4 +1,3 @@
-use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -6,23 +5,32 @@ use sea_orm::{
     ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
     QueryResult, Statement, TransactionTrait as _,
 };
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use crate::application::db::{
     errors::{BeginError, CommitError, RollbackError},
     tx_manager::{ActiveTxManager, TxManager},
 };
 
-enum State {
-    Fresh,
-    Active(Vec<DatabaseTransaction>),
-    Failed(Vec<DatabaseTransaction>),
-    Busy,
-    Closed,
-}
-
 pub struct TransactionContext {
     pool: Arc<DatabaseConnection>,
-    state: Mutex<State>,
+    operation: Semaphore,
+    transaction: Mutex<Option<Transaction>>,
+}
+
+#[derive(Default)]
+struct Transaction {
+    connection: Option<DatabaseTransaction>,
+    rollback_to: Option<usize>,
+    failed: bool,
+}
+
+impl Transaction {
+    fn take(&mut self) -> Result<DatabaseTransaction, DbErr> {
+        self.connection
+            .take()
+            .ok_or_else(|| DbErr::Custom("Transaction is in use or was cancelled".into()))
+    }
 }
 
 impl TransactionContext {
@@ -30,67 +38,64 @@ impl TransactionContext {
     pub const fn new(pool: Arc<DatabaseConnection>) -> Self {
         Self {
             pool,
-            state: Mutex::new(State::Fresh),
+            operation: Semaphore::const_new(1),
+            transaction: Mutex::new(None),
         }
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn transaction(&self) -> MutexGuard<'_, Option<Transaction>> {
+        self.transaction
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    // The future owns the transactions during I/O. Cancelling it drops them.
-    fn take(&self) -> Result<Vec<DatabaseTransaction>, DbErr> {
-        let mut state = self.state();
-        match &mut *state {
-            State::Active(stack) => {
-                let stack = mem::take(stack);
-                *state = State::Busy;
-                Ok(stack)
-            }
-            State::Failed(_) => Err(DbErr::Custom("Transaction must roll back".into())),
-            State::Busy => Err(DbErr::Custom(
-                "Transaction has another operation in flight".into(),
-            )),
-            _ => Err(DbErr::Custom("No active transaction".into())),
-        }
-    }
-
-    fn restore(&self, next: State) -> Result<(), DbErr> {
-        let mut state = self.state();
-        if !matches!(*state, State::Busy) {
-            return Err(DbErr::Custom("Transaction was closed".into()));
-        }
-        *state = next;
-        Ok(())
+    fn acquire(&self) -> Result<SemaphorePermit<'_>, DbErr> {
+        self.operation
+            .try_acquire()
+            .map_err(|_| DbErr::Custom("Transaction closed or another operation in flight".into()))
     }
 
     async fn with_transaction<T>(
         &self,
         query: impl AsyncFnOnce(&DatabaseTransaction) -> Result<T, DbErr>,
     ) -> Result<T, DbErr> {
-        let stack = self.take()?;
-        let tx = stack.last().expect("active transaction");
-        let result = query(tx).await;
-        self.restore(if result.is_ok() {
-            State::Active(stack)
-        } else {
-            State::Failed(stack)
-        })?;
+        let _operation = self.acquire()?;
+        // Cancellation drops the connection instead of allowing a later commit.
+        let (tx, rollback_to) = {
+            let mut slot = self.transaction();
+            let current = slot
+                .as_mut()
+                .ok_or_else(|| DbErr::Custom("No active transaction".into()))?;
+            if current.failed && current.rollback_to.is_none() {
+                return Err(DbErr::Custom("Transaction must roll back".into()));
+            }
+            (current.take()?, current.rollback_to.take())
+        };
+        if let Some(depth) = rollback_to {
+            SeaOrmActiveTxManager::rollback_to(&tx, depth).await?;
+        }
+        let result = query(&tx).await;
+        self.restore(tx, result.is_err())?;
         result
     }
 
+    fn restore(&self, tx: DatabaseTransaction, failed: bool) -> Result<(), DbErr> {
+        let mut slot = self.transaction();
+        let current = slot
+            .as_mut()
+            .ok_or_else(|| DbErr::Custom("Transaction was closed".into()))?;
+        current.connection = Some(tx);
+        current.failed = failed;
+        Ok(())
+    }
+
     pub async fn finalize(&self) -> Result<(), DbErr> {
-        let previous = mem::replace(&mut *self.state(), State::Closed);
-        match previous {
-            State::Active(mut stack) | State::Failed(mut stack) => {
-                while let Some(tx) = stack.pop() {
-                    tx.rollback().await?;
-                }
-                Ok(())
-            }
-            State::Busy => Err(DbErr::Custom("Transaction still in use".into())),
-            _ => Ok(()),
+        self.operation.close();
+        let current = self.transaction().take();
+        if let Some(mut current) = current {
+            current.take()?.rollback().await?;
         }
+        Ok(())
     }
 }
 
@@ -141,83 +146,105 @@ pub struct SeaOrmActiveTxManager {
 #[async_trait]
 impl TxManager for SeaOrmTxManager {
     async fn begin(&self) -> Result<Box<dyn ActiveTxManager>, BeginError> {
+        let _operation = self.context.acquire()?;
         {
-            let mut state = self.context.state();
-            if !matches!(*state, State::Fresh) {
-                return Err(BeginError::new(
-                    "This request already used its transaction".into(),
-                ));
+            let mut slot = self.context.transaction();
+            if slot.is_some() {
+                return Err(BeginError::new("Transaction already active".into()));
             }
-            *state = State::Busy;
+            if self.context.operation.is_closed() {
+                return Err(BeginError::new("Request already closed".into()));
+            }
+            *slot = Some(Transaction::default());
         }
         let active = SeaOrmActiveTxManager {
             context: self.context.clone(),
-            depth: 1,
+            depth: 0,
             finished: false,
         };
         let tx = self.context.pool.begin().await?;
-        self.context.restore(State::Active(vec![tx]))?;
+        self.context.restore(tx, false)?;
         Ok(Box::new(active))
     }
 }
 
 impl SeaOrmActiveTxManager {
-    async fn finish(&mut self, commit: bool) -> Result<(), DbErr> {
-        let (mut stack, failed) = {
-            let mut state = self.context.state();
-            let previous = mem::replace(&mut *state, State::Closed);
-            let failed = matches!(previous, State::Failed(_));
-            let (State::Active(stack) | State::Failed(stack)) = previous else {
-                return Err(DbErr::Custom("No available transaction".into()));
-            };
-            if stack.len() != self.depth {
-                return Err(DbErr::Custom("Unfinished savepoint".into()));
-            }
-            if self.depth > 1 {
-                *state = State::Busy;
-            }
-            (stack, failed)
-        };
-        let tx = stack.pop().expect("active transaction");
-        if commit && !failed {
-            tx.commit().await?;
-        } else {
-            tx.rollback().await?;
-        }
-        if !stack.is_empty() {
-            self.context.restore(State::Active(stack))?;
-        }
+    // PostgreSQL keeps the savepoints on the single connection owned by this request.
+    async fn rollback_to(tx: &DatabaseTransaction, depth: usize) -> Result<(), DbErr> {
+        tx.execute_unprepared(&format!(
+            "ROLLBACK TO SAVEPOINT nested_{depth}; RELEASE SAVEPOINT nested_{depth}"
+        ))
+        .await?;
+        Ok(())
+    }
+
+    async fn finish_root(&mut self, commit: bool) -> Result<(), DbErr> {
+        let _operation = self.context.acquire()?;
         self.finished = true;
-        if commit && failed {
+        let mut current = self
+            .context
+            .transaction()
+            .take()
+            .ok_or_else(|| DbErr::Custom("No active transaction".into()))?;
+        let tx = current.take()?;
+        if !commit {
+            return tx.rollback().await;
+        }
+        if let Some(depth) = current.rollback_to {
+            Self::rollback_to(&tx, depth).await?;
+        } else if current.failed {
+            tx.rollback().await?;
             return Err(DbErr::Custom(
                 "Transaction rolled back after a failed query".into(),
             ));
         }
-        Ok(())
+        tx.commit().await
     }
 }
 
 #[async_trait]
 impl ActiveTxManager for SeaOrmActiveTxManager {
     async fn begin_nested(&mut self) -> Result<Box<dyn ActiveTxManager + '_>, BeginError> {
-        let mut stack = self.context.take()?;
-        let tx = stack.last().expect("active transaction").begin().await?;
-        stack.push(tx);
-        self.context.restore(State::Active(stack))?;
+        let depth = self.depth + 1;
+        self.context
+            .execute_unprepared(&format!("SAVEPOINT nested_{depth}"))
+            .await?;
         Ok(Box::new(Self {
             context: self.context.clone(),
-            depth: self.depth + 1,
+            depth,
             finished: false,
         }))
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), CommitError> {
-        self.finish(true).await?;
+        if self.depth == 0 {
+            self.finish_root(true).await?;
+        } else {
+            self.context
+                .execute_unprepared(&format!("RELEASE SAVEPOINT nested_{}", self.depth))
+                .await?;
+            self.finished = true;
+        }
         Ok(())
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), RollbackError> {
-        self.finish(false).await?;
+        if self.depth == 0 {
+            self.finish_root(false).await?;
+        } else {
+            let _operation = self.context.acquire()?;
+            let tx = {
+                let mut slot = self.context.transaction();
+                let current = slot
+                    .as_mut()
+                    .ok_or_else(|| RollbackError::new("No active transaction".into()))?;
+                current.rollback_to = None;
+                current.take()?
+            };
+            Self::rollback_to(&tx, self.depth).await?;
+            self.context.restore(tx, false)?;
+            self.finished = true;
+        }
         Ok(())
     }
 }
@@ -227,13 +254,12 @@ impl Drop for SeaOrmActiveTxManager {
         if self.finished {
             return;
         }
-        let mut state = self.context.state();
-        let previous = mem::replace(&mut *state, State::Closed);
-        if let State::Active(mut stack) | State::Failed(mut stack) = previous {
-            drop(stack.pop());
-            if self.depth > 1 && stack.len() == self.depth - 1 {
-                *state = State::Active(stack);
-            }
+        let mut slot = self.context.transaction();
+        if self.depth == 0 {
+            *slot = None;
+        } else if let Some(tx) = slot.as_mut() {
+            // Drop cannot await. Resolve the savepoint before the next statement or commit.
+            tx.rollback_to = Some(self.depth);
         }
     }
 }
