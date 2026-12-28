@@ -49,7 +49,7 @@ registry! {
 
 #[fragment(pub transactions)]
 registry! {
-    use froodi::{DefaultScope::App, Inject, InjectTransient, boxed};
+    use froodi::{DefaultScope::{App, Request}, Inject, InjectTransient, boxed};
     use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
     use crate::application::{db::tx_manager::TxManager, user::interfaces::UserReader};
@@ -59,14 +59,15 @@ registry! {
         tx_manager::{SeaOrmTxManager, UserRepoFactory},
     };
 
-    scope(App) [
+    provide(App, || {
+        let factory: UserRepoFactory<DatabaseTransaction> =
+            |tx| Box::new(SeaOrmUserRepo::new(tx));
+        Ok(factory)
+    }),
+
+    scope(Request) [
         provide(|Inject(pool): Inject<DatabaseConnection>| async move {
             Ok(boxed!(SeaOrmUserReader::new(pool); UserReader))
-        }),
-        provide(|| {
-            let factory: UserRepoFactory<DatabaseTransaction> =
-                |tx| Box::new(SeaOrmUserRepo::new(tx));
-            Ok(factory)
         }),
         provide(|Inject(pool), InjectTransient(user_repo_factory)| async move {
             Ok(boxed!(SeaOrmTxManager::new(pool, user_repo_factory); TxManager))
