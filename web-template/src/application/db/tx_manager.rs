@@ -25,6 +25,9 @@ pub trait TxManager: Send + Sync {
 /// Owns an active transaction and creates repositories scoped to it.
 #[async_trait]
 pub trait ActiveTxManager: Send {
+    /// Starts a nested transaction at a savepoint and exclusively borrows the parent.
+    async fn begin_nested(&mut self) -> Result<Box<dyn ActiveTxManager + '_>, BeginError>;
+
     async fn commit(self: Box<Self>) -> Result<(), CommitError>;
     async fn rollback(self: Box<Self>) -> Result<(), RollbackError>;
 

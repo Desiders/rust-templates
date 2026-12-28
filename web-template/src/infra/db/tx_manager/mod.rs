@@ -46,6 +46,14 @@ impl TxManager for SeaOrmTxManager {
 
 #[async_trait]
 impl ActiveTxManager for SeaOrmActiveTxManager {
+    async fn begin_nested(&mut self) -> Result<Box<dyn ActiveTxManager + '_>, BeginError> {
+        let transaction = self.transaction.begin().await?;
+        Ok(Box::new(Self {
+            transaction,
+            factories: self.factories.clone(),
+        }))
+    }
+
     async fn commit(self: Box<Self>) -> Result<(), CommitError> {
         self.transaction.commit().await?;
         Ok(())
