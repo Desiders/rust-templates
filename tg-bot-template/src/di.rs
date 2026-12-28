@@ -51,20 +51,29 @@ registry! {
 
 #[fragment(transactions)]
 registry! {
-    use froodi::{DefaultScope::{App, Request}, Inject, boxed};
+    use froodi::{DefaultScope::App, Inject, InjectTransient, boxed};
+    use sea_orm::{DatabaseConnection, DatabaseTransaction};
 
-    use crate::application::db::tx_manager::TxManager;
-    use crate::infra::db::tx_manager::{
-        SeaOrmTxManager,
-        factories::{DefaultUserReaderFactory, DefaultUserRepoFactory, TxManagerFactories},
+    use crate::application::{db::tx_manager::TxManager, user::interfaces::UserReader};
+    use crate::infra::db::{
+        readers::user::SeaOrmUserReader,
+        repos::user::SeaOrmUserRepo,
+        tx_manager::{SeaOrmTxManager, UserRepoFactory},
     };
 
-    provide(App, || Ok(TxManagerFactories::new(
-        Box::new(DefaultUserReaderFactory), Box::new(DefaultUserRepoFactory),
-    ))),
-    provide(Request, |Inject(pool), Inject(factories)| async move {
-        Ok(boxed!(SeaOrmTxManager::new(pool, factories); TxManager))
-    }),
+    scope(App) [
+        provide(|Inject(pool): Inject<DatabaseConnection>| async move {
+            Ok(boxed!(SeaOrmUserReader::new(pool); UserReader))
+        }),
+        provide(|| {
+            let factory: UserRepoFactory<DatabaseTransaction> =
+                |tx| Box::new(SeaOrmUserRepo::new(tx));
+            Ok(factory)
+        }),
+        provide(|Inject(pool), InjectTransient(user_repo_factory)| async move {
+            Ok(boxed!(SeaOrmTxManager::new(pool, user_repo_factory); TxManager))
+        }),
+    ],
 }
 
 #[fragment(interactors)]
@@ -75,7 +84,7 @@ registry! {
 
     scope(Request) [
         provide(|InjectTransient(tx)| async move { Ok(SaveUser::new(tx)) }),
-        provide(|InjectTransient(tx)| async move { Ok(GetCurrentUser::new(tx)) }),
+        provide(|InjectTransient(user_reader)| async move { Ok(GetCurrentUser::new(user_reader)) }),
     ],
 }
 

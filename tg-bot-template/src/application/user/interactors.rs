@@ -1,7 +1,7 @@
 use tracing::{info, instrument};
 
 use crate::{
-    application::{common::Interactor, db::tx_manager::TxManager},
+    application::{common::Interactor, db::tx_manager::TxManager, user::interfaces::UserReader},
     domain::{
         common::errors::ErrKind,
         user::{
@@ -16,7 +16,7 @@ pub struct SaveUser {
 }
 
 pub struct GetCurrentUser {
-    tx_manager: Box<dyn TxManager>,
+    user_reader: Box<dyn UserReader>,
 }
 
 impl SaveUser {
@@ -26,8 +26,8 @@ impl SaveUser {
 }
 
 impl GetCurrentUser {
-    pub const fn new(tx_manager: Box<dyn TxManager>) -> Self {
-        Self { tx_manager }
+    pub const fn new(user_reader: Box<dyn UserReader>) -> Self {
+        Self { user_reader }
     }
 }
 
@@ -64,8 +64,7 @@ impl Interactor<i64> for &GetCurrentUser {
 
     #[instrument(skip_all)]
     async fn execute(self, tg_id: i64) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_tg_id(tg_id).await?;
+        let user = self.user_reader.get_by_tg_id(tg_id).await?;
         info!(tg_id = user.tg_id, "Current user received");
 
         Ok(user)
