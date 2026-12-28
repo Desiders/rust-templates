@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sea_orm::{ActiveValue::Set, ConnectionTrait, EntityTrait as _, SqlErr};
+use sea_orm::{ActiveValue::Set, EntityTrait as _, SqlErr};
 use uuid::Uuid;
 
 use crate::{
@@ -13,22 +13,22 @@ use crate::{
             errors::{UserAlreadyExists, UserByIdNotFound},
         },
     },
-    infra::db::models::users,
+    infra::db::{models::users, tx_manager::TransactionContext},
 };
 
-pub struct SeaOrmUserRepo<Conn> {
-    conn: Arc<Conn>,
+pub struct SeaOrmUserRepo {
+    conn: Arc<TransactionContext>,
 }
 
-impl<Conn> SeaOrmUserRepo<Conn> {
+impl SeaOrmUserRepo {
     #[must_use]
-    pub const fn new(conn: Arc<Conn>) -> Self {
+    pub const fn new(conn: Arc<TransactionContext>) -> Self {
         Self { conn }
     }
 }
 
 #[async_trait]
-impl<Conn: ConnectionTrait + Send> UserRepo for SeaOrmUserRepo<Conn> {
+impl UserRepo for SeaOrmUserRepo {
     async fn add(
         &self,
         User {
@@ -47,8 +47,8 @@ impl<Conn: ConnectionTrait + Send> UserRepo for SeaOrmUserRepo<Conn> {
             updated_at: Set(updated_at),
         };
 
-        Entity::insert(model)
-            .exec_with_returning(self.conn.as_ref())
+        self.conn
+            .run(async |conn| Entity::insert(model).exec_with_returning(conn).await)
             .await
             .map(Into::into)
             .map_err(|err| match err.sql_err() {
@@ -62,7 +62,11 @@ impl<Conn: ConnectionTrait + Send> UserRepo for SeaOrmUserRepo<Conn> {
     async fn delete_by_id(&self, id: Uuid) -> Result<(), ErrKind<UserByIdNotFound>> {
         use users::Entity;
 
-        match Entity::delete_by_id(id).exec(self.conn.as_ref()).await {
+        match self
+            .conn
+            .run(async |conn| Entity::delete_by_id(id).exec(conn).await)
+            .await
+        {
             Ok(result) if result.rows_affected == 0 => {
                 Err(ErrKind::Expected(UserByIdNotFound { id }))
             }

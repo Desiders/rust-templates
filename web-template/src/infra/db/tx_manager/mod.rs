@@ -1,54 +1,95 @@
-//! One explicit unit of work per request. Only the handle and an admitted
-//! operation keep the underlying transaction alive. Froodi caches a weak link.
-mod connection;
-mod session;
-
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
-use sea_orm::{DatabaseConnection, DbErr, TransactionTrait as _};
+use sea_orm::{
+    DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr, TransactionTrait as _,
+};
 
 use crate::application::db::{
     errors::{BeginError, CommitError, RollbackError},
     tx_manager::{ActiveTxManager, TxManager},
 };
-use session::{Finish, Lease, Session};
 
-/// Shared by the request's repositories. This has no pool and cannot issue BEGIN.
+#[derive(Default)]
+enum State {
+    #[default]
+    Fresh,
+    Active(Vec<DatabaseTransaction>),
+    Failed(Vec<DatabaseTransaction>),
+    Busy,
+    Closed,
+}
+
 #[derive(Default)]
 pub struct TransactionContext {
-    session: OnceLock<Weak<Session>>,
+    state: Mutex<State>,
 }
 
 impl TransactionContext {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            session: OnceLock::new(),
+            state: Mutex::new(State::Fresh),
         }
     }
 
-    /// Revoke access even if the scope closes during BEGIN or a query.
-    /// An in-flight query discards its transaction on return. A root finish
-    /// already sent to the driver owns its outcome. This call cannot confirm
-    /// that outcome or wait for a rollback already queued by Drop.
-    ///
-    /// # Errors
-    /// Returns an error on a racing open/query or a failed explicit rollback.
-    pub async fn finalize(&self) -> Result<(), DbErr> {
-        if let Some(owner) = self.session.get_or_init(Weak::new).upgrade() {
-            owner.finalize().await?;
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    // The future owns the transactions during I/O. Cancelling it drops them.
+    fn take(&self) -> Result<Vec<DatabaseTransaction>, DbErr> {
+        let mut state = self.state();
+        match &mut *state {
+            State::Active(stack) => {
+                let stack = std::mem::take(stack);
+                *state = State::Busy;
+                Ok(stack)
+            }
+            State::Failed(_) => Err(DbErr::Custom("Transaction must roll back".into())),
+            State::Busy => Err(DbErr::Custom(
+                "Transaction has another operation in flight".into(),
+            )),
+            _ => Err(DbErr::Custom("No active transaction".into())),
         }
+    }
+
+    fn restore(&self, next: State) -> Result<(), DbErr> {
+        let mut state = self.state();
+        if !matches!(*state, State::Busy) {
+            return Err(DbErr::Custom("Transaction was closed".into()));
+        }
+        *state = next;
         Ok(())
     }
 
-    fn query(&self) -> Result<Lease, DbErr> {
-        let session = self
-            .session
-            .get()
-            .and_then(Weak::upgrade)
-            .ok_or_else(session::closed)?;
-        session.query()
+    pub async fn run<T>(
+        &self,
+        query: impl AsyncFnOnce(&DatabaseExecutor<'_>) -> Result<T, DbErr>,
+    ) -> Result<T, DbErr> {
+        let stack = self.take()?;
+        let tx = stack.last().expect("active transaction");
+        let result = query(&DatabaseExecutor::from(tx)).await;
+        self.restore(if result.is_ok() {
+            State::Active(stack)
+        } else {
+            State::Failed(stack)
+        })?;
+        result
+    }
+
+    pub async fn finalize(&self) -> Result<(), DbErr> {
+        let previous = std::mem::replace(&mut *self.state(), State::Closed);
+        match previous {
+            State::Active(mut stack) | State::Failed(mut stack) => {
+                while let Some(tx) = stack.pop() {
+                    tx.rollback().await?;
+                }
+                Ok(())
+            }
+            State::Busy => Err(DbErr::Custom("Transaction still in use".into())),
+            _ => Ok(()),
+        }
     }
 }
 
@@ -64,59 +105,108 @@ impl SeaOrmTxManager {
     }
 }
 
+pub struct SeaOrmActiveTxManager {
+    context: Arc<TransactionContext>,
+    depth: usize,
+    finished: bool,
+}
+
 #[async_trait]
 impl TxManager for SeaOrmTxManager {
     async fn begin(&self) -> Result<Box<dyn ActiveTxManager>, BeginError> {
-        let owner = Session::opening();
-        // Reserve before awaiting pool acquisition. Never rebind a stale context.
-        self.context
-            .session
-            .set(Arc::downgrade(&owner))
-            .map_err(|_| BeginError::new("This request already used its transaction".into()))?;
-        let tx = self.pool.begin().await?;
-        owner.activate(tx)?;
-        Ok(Box::new(SeaOrmActiveTxManager {
-            owner: Some(owner),
+        {
+            let mut state = self.context.state();
+            if !matches!(*state, State::Fresh) {
+                return Err(BeginError::new(
+                    "This request already used its transaction".into(),
+                ));
+            }
+            *state = State::Busy;
+        }
+        let active = SeaOrmActiveTxManager {
+            context: self.context.clone(),
             depth: 1,
-        }))
+            finished: false,
+        };
+        let tx = self.pool.begin().await?;
+        self.context.restore(State::Active(vec![tx]))?;
+        Ok(Box::new(active))
     }
 }
 
-/// Nested handles borrow their parent via the public trait. The depth also
-/// detects an out-of-order finish if a nested handle has been forgotten.
-pub struct SeaOrmActiveTxManager {
-    owner: Option<Arc<Session>>,
-    depth: usize,
+impl SeaOrmActiveTxManager {
+    async fn finish(&mut self, commit: bool) -> Result<(), DbErr> {
+        let (mut stack, failed) = {
+            let mut state = self.context.state();
+            let previous = std::mem::replace(&mut *state, State::Closed);
+            let failed = matches!(previous, State::Failed(_));
+            let (State::Active(stack) | State::Failed(stack)) = previous else {
+                return Err(DbErr::Custom("No available transaction".into()));
+            };
+            if stack.len() != self.depth {
+                return Err(DbErr::Custom("Unfinished savepoint".into()));
+            }
+            if self.depth > 1 {
+                *state = State::Busy;
+            }
+            (stack, failed)
+        };
+        let tx = stack.pop().expect("active transaction");
+        if commit && !failed {
+            tx.commit().await?;
+        } else {
+            tx.rollback().await?;
+        }
+        if !stack.is_empty() {
+            self.context.restore(State::Active(stack))?;
+        }
+        self.finished = true;
+        if commit && failed {
+            return Err(DbErr::Custom(
+                "Transaction rolled back after a failed query".into(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[async_trait]
 impl ActiveTxManager for SeaOrmActiveTxManager {
     async fn begin_nested(&mut self) -> Result<Box<dyn ActiveTxManager + '_>, BeginError> {
-        let owner = self.owner.as_ref().ok_or_else(session::closed)?;
-        owner.savepoint(self.depth).await?;
+        let mut stack = self.context.take()?;
+        let tx = stack.last().expect("active transaction").begin().await?;
+        stack.push(tx);
+        self.context.restore(State::Active(stack))?;
         Ok(Box::new(Self {
-            owner: Some(owner.clone()),
+            context: self.context.clone(),
             depth: self.depth + 1,
+            finished: false,
         }))
     }
 
     async fn commit(mut self: Box<Self>) -> Result<(), CommitError> {
-        let owner = self.owner.take().ok_or_else(session::closed)?;
-        owner.finish(self.depth, Finish::Commit).await?;
+        self.finish(true).await?;
         Ok(())
     }
 
     async fn rollback(mut self: Box<Self>) -> Result<(), RollbackError> {
-        let owner = self.owner.take().ok_or_else(session::closed)?;
-        owner.finish(self.depth, Finish::Rollback).await?;
+        self.finish(false).await?;
         Ok(())
     }
 }
 
 impl Drop for SeaOrmActiveTxManager {
     fn drop(&mut self) {
-        if let Some(owner) = self.owner.take() {
-            owner.abandon(self.depth);
+        if self.finished {
+            return;
+        }
+        let mut state = self.context.state();
+        let previous = std::mem::replace(&mut *state, State::Closed);
+        if let State::Active(mut stack) | State::Failed(mut stack) = previous {
+            drop(stack.pop());
+            if self.depth > 1 && stack.len() == self.depth - 1 {
+                *state = State::Active(stack);
+            }
         }
     }
 }
