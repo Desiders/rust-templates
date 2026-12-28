@@ -1,4 +1,3 @@
-use std::sync::Arc;
 use tracing::{info, instrument};
 
 use crate::{
@@ -13,21 +12,21 @@ use crate::{
 };
 
 pub struct SaveUser {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    tx_manager: Box<dyn TxManager>,
 }
 
 pub struct GetCurrentUser {
-    user_reader: Arc<Box<dyn UserReader>>,
+    user_reader: Box<dyn UserReader>,
 }
 
 impl SaveUser {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
+    pub const fn new(tx_manager: Box<dyn TxManager>) -> Self {
         Self { tx_manager }
     }
 }
 
 impl GetCurrentUser {
-    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+    pub const fn new(user_reader: Box<dyn UserReader>) -> Self {
         Self { user_reader }
     }
 }

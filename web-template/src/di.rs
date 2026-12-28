@@ -76,18 +76,20 @@ registry! {
 
 #[fragment(pub interactors)]
 registry! {
-    use froodi::{DefaultScope::Request, Inject};
+    use froodi::{DefaultScope::Request, InjectTransient};
 
     use crate::application::user::interactors::{
         AddUser, DeleteUserById, GetUserById, GetUserByUsername, GetUsers,
     };
 
     scope(Request) [
-        provide(|Inject(tx)| async move { Ok(AddUser::new(tx)) }),
-        provide(|Inject(user_reader)| async move { Ok(GetUserById::new(user_reader)) }),
-        provide(|Inject(user_reader)| async move { Ok(GetUserByUsername::new(user_reader)) }),
-        provide(|Inject(user_reader)| async move { Ok(GetUsers::new(user_reader)) }),
-        provide(|Inject(tx)| async move { Ok(DeleteUserById::new(tx)) }),
+        provide(|InjectTransient(tx)| async move { Ok(AddUser::new(tx)) }),
+        provide(|InjectTransient(user_reader)| async move { Ok(GetUserById::new(user_reader)) }),
+        provide(|InjectTransient(user_reader)| async move {
+            Ok(GetUserByUsername::new(user_reader))
+        }),
+        provide(|InjectTransient(user_reader)| async move { Ok(GetUsers::new(user_reader)) }),
+        provide(|InjectTransient(tx)| async move { Ok(DeleteUserById::new(tx)) }),
     ],
 }
 

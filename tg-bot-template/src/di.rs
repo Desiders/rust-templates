@@ -78,13 +78,13 @@ registry! {
 
 #[fragment(interactors)]
 registry! {
-    use froodi::{DefaultScope::Request, Inject};
+    use froodi::{DefaultScope::Request, InjectTransient};
 
     use crate::application::user::interactors::{GetCurrentUser, SaveUser};
 
     scope(Request) [
-        provide(|Inject(tx)| async move { Ok(SaveUser::new(tx)) }),
-        provide(|Inject(user_reader)| async move { Ok(GetCurrentUser::new(user_reader)) }),
+        provide(|InjectTransient(tx)| async move { Ok(SaveUser::new(tx)) }),
+        provide(|InjectTransient(user_reader)| async move { Ok(GetCurrentUser::new(user_reader)) }),
     ],
 }
 
