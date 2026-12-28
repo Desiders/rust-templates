@@ -1,3 +1,4 @@
+use std::mem;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
@@ -42,7 +43,7 @@ impl TransactionContext {
         let mut state = self.state();
         match &mut *state {
             State::Active(stack) => {
-                let stack = std::mem::take(stack);
+                let stack = mem::take(stack);
                 *state = State::Busy;
                 Ok(stack)
             }
@@ -79,7 +80,7 @@ impl TransactionContext {
     }
 
     pub async fn finalize(&self) -> Result<(), DbErr> {
-        let previous = std::mem::replace(&mut *self.state(), State::Closed);
+        let previous = mem::replace(&mut *self.state(), State::Closed);
         match previous {
             State::Active(mut stack) | State::Failed(mut stack) => {
                 while let Some(tx) = stack.pop() {
@@ -164,7 +165,7 @@ impl SeaOrmActiveTxManager {
     async fn finish(&mut self, commit: bool) -> Result<(), DbErr> {
         let (mut stack, failed) = {
             let mut state = self.context.state();
-            let previous = std::mem::replace(&mut *state, State::Closed);
+            let previous = mem::replace(&mut *state, State::Closed);
             let failed = matches!(previous, State::Failed(_));
             let (State::Active(stack) | State::Failed(stack)) = previous else {
                 return Err(DbErr::Custom("No available transaction".into()));
@@ -227,7 +228,7 @@ impl Drop for SeaOrmActiveTxManager {
             return;
         }
         let mut state = self.context.state();
-        let previous = std::mem::replace(&mut *state, State::Closed);
+        let previous = mem::replace(&mut *state, State::Closed);
         if let State::Active(mut stack) | State::Failed(mut stack) = previous {
             drop(stack.pop());
             if self.depth > 1 && stack.len() == self.depth - 1 {
