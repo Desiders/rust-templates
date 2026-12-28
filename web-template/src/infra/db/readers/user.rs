@@ -4,6 +4,7 @@ use sea_orm::{
     QuerySelect as _,
 };
 use std::convert::Infallible;
+use std::ops::Deref;
 use uuid::Uuid;
 
 use crate::{
@@ -21,22 +22,26 @@ use crate::{
     infra::db::models::users,
 };
 
-pub struct SeaOrmUserReader<'a, Conn> {
-    conn: &'a Conn,
+pub struct SeaOrmUserReader<Conn> {
+    conn: Conn,
 }
 
-impl<'a, Conn> SeaOrmUserReader<'a, Conn> {
-    pub const fn new(conn: &'a Conn) -> Self {
+impl<Conn> SeaOrmUserReader<Conn> {
+    pub const fn new(conn: Conn) -> Self {
         Self { conn }
     }
 }
 
 #[async_trait]
-impl<Conn: ConnectionTrait> UserReader for SeaOrmUserReader<'_, Conn> {
+impl<Conn> UserReader for SeaOrmUserReader<Conn>
+where
+    Conn: Deref + Send + Sync,
+    Conn::Target: ConnectionTrait + Sized,
+{
     async fn get_by_id(&self, id: Uuid) -> Result<User, ErrKind<UserByIdNotFound>> {
         use users::Entity;
 
-        match Entity::find_by_id(id).one(self.conn).await {
+        match Entity::find_by_id(id).one(&*self.conn).await {
             Ok(Some(user)) => Ok(user.into()),
             Ok(None) => Err(ErrKind::Expected(UserByIdNotFound { id })),
             Err(err) => Err(ErrKind::Unexpected(err.into())),
@@ -51,7 +56,7 @@ impl<Conn: ConnectionTrait> UserReader for SeaOrmUserReader<'_, Conn> {
 
         match Entity::find()
             .filter(Username.eq(username.clone()))
-            .one(self.conn)
+            .one(&*self.conn)
             .await
         {
             Ok(Some(user)) => Ok(user.into()),
@@ -80,7 +85,7 @@ impl<Conn: ConnectionTrait> UserReader for SeaOrmUserReader<'_, Conn> {
         query = query.limit(pagination.limit());
 
         query
-            .all(self.conn)
+            .all(&*self.conn)
             .await
             .map(|users| users.into_iter().map(Into::into).collect())
             .map_err(|err| ErrKind::Unexpected(err.into()))

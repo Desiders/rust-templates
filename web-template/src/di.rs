@@ -50,19 +50,24 @@ registry! {
 #[fragment(pub transactions)]
 registry! {
     use froodi::{DefaultScope::App, Inject, boxed};
+    use sea_orm::DatabaseConnection;
 
-    use crate::application::db::tx_manager::TxManager;
-    use crate::infra::db::tx_manager::{
-        SeaOrmTxManager,
-        factories::{DefaultUserReaderFactory, DefaultUserRepoFactory, TxManagerFactories},
+    use crate::application::{db::tx_manager::TxManager, user::interfaces::UserReader};
+    use crate::infra::db::{
+        readers::user::SeaOrmUserReader,
+        tx_manager::{
+            SeaOrmTxManager,
+            factories::{DefaultUserRepoFactory, UserRepoFactory},
+        },
     };
 
     scope(App) [
-        provide(|| Ok(TxManagerFactories::new(
-            Box::new(DefaultUserReaderFactory), Box::new(DefaultUserRepoFactory),
-        ))),
-        provide(|Inject(pool), Inject(factories)| async move {
-            Ok(boxed!(SeaOrmTxManager::new(pool, factories); TxManager))
+        provide(|Inject(pool): Inject<DatabaseConnection>| async move {
+            Ok(boxed!(SeaOrmUserReader::new(pool); UserReader))
+        }),
+        provide(|| Ok(boxed!(DefaultUserRepoFactory; UserRepoFactory))),
+        provide(|Inject(pool), Inject(user_repo_factory)| async move {
+            Ok(boxed!(SeaOrmTxManager::new(pool, user_repo_factory); TxManager))
         }),
     ],
 }
@@ -77,9 +82,9 @@ registry! {
 
     scope(Request) [
         provide(|Inject(tx)| async move { Ok(AddUser::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUserById::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUserByUsername::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUsers::new(tx)) }),
+        provide(|Inject(users)| async move { Ok(GetUserById::new(users)) }),
+        provide(|Inject(users)| async move { Ok(GetUserByUsername::new(users)) }),
+        provide(|Inject(users)| async move { Ok(GetUsers::new(users)) }),
         provide(|Inject(tx)| async move { Ok(DeleteUserById::new(tx)) }),
     ],
 }
