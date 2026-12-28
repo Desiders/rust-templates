@@ -1,5 +1,3 @@
-pub mod factories;
-
 use async_trait::async_trait;
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait as _};
 use std::sync::Arc;
@@ -11,18 +9,16 @@ use crate::application::{
     },
     user::interfaces::UserRepo,
 };
-use factories::UserRepoFactory;
+
+pub type UserRepoFactory = fn(&DatabaseTransaction) -> Box<dyn UserRepo + '_>;
 
 pub struct SeaOrmTxManager {
     pool: Arc<DatabaseConnection>,
-    user_repo_factory: Arc<Box<dyn UserRepoFactory>>,
+    user_repo_factory: UserRepoFactory,
 }
 
 impl SeaOrmTxManager {
-    pub const fn new(
-        pool: Arc<DatabaseConnection>,
-        user_repo_factory: Arc<Box<dyn UserRepoFactory>>,
-    ) -> Self {
+    pub const fn new(pool: Arc<DatabaseConnection>, user_repo_factory: UserRepoFactory) -> Self {
         Self {
             pool,
             user_repo_factory,
@@ -32,7 +28,7 @@ impl SeaOrmTxManager {
 
 pub struct SeaOrmActiveTxManager {
     transaction: DatabaseTransaction,
-    user_repo_factory: Arc<Box<dyn UserRepoFactory>>,
+    user_repo_factory: UserRepoFactory,
 }
 
 #[async_trait]
@@ -41,7 +37,7 @@ impl TxManager for SeaOrmTxManager {
         let transaction = self.pool.begin().await?;
         Ok(Box::new(SeaOrmActiveTxManager {
             transaction,
-            user_repo_factory: self.user_repo_factory.clone(),
+            user_repo_factory: self.user_repo_factory,
         }))
     }
 }
@@ -52,7 +48,7 @@ impl ActiveTxManager for SeaOrmActiveTxManager {
         let transaction = self.transaction.begin().await?;
         Ok(Box::new(Self {
             transaction,
-            user_repo_factory: self.user_repo_factory.clone(),
+            user_repo_factory: self.user_repo_factory,
         }))
     }
 
@@ -67,6 +63,6 @@ impl ActiveTxManager for SeaOrmActiveTxManager {
     }
 
     fn user_repo(&self) -> Box<dyn UserRepo + '_> {
-        self.user_repo_factory.create(&self.transaction)
+        (self.user_repo_factory)(&self.transaction)
     }
 }
