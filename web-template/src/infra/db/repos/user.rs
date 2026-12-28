@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use sea_orm::{ActiveValue::Set, ConnectionTrait, EntityTrait as _, SqlErr};
 use uuid::Uuid;
@@ -14,18 +16,19 @@ use crate::{
     infra::db::models::users,
 };
 
-pub struct SeaOrmUserRepo<'a, Conn> {
-    conn: &'a Conn,
+pub struct SeaOrmUserRepo<Conn> {
+    conn: Arc<Conn>,
 }
 
-impl<'a, Conn> SeaOrmUserRepo<'a, Conn> {
-    pub const fn new(conn: &'a Conn) -> Self {
+impl<Conn> SeaOrmUserRepo<Conn> {
+    #[must_use]
+    pub const fn new(conn: Arc<Conn>) -> Self {
         Self { conn }
     }
 }
 
 #[async_trait]
-impl<Conn: ConnectionTrait> UserRepo for SeaOrmUserRepo<'_, Conn> {
+impl<Conn: ConnectionTrait + Send> UserRepo for SeaOrmUserRepo<Conn> {
     async fn add(
         &self,
         User {
@@ -45,7 +48,7 @@ impl<Conn: ConnectionTrait> UserRepo for SeaOrmUserRepo<'_, Conn> {
         };
 
         Entity::insert(model)
-            .exec_with_returning(self.conn)
+            .exec_with_returning(self.conn.as_ref())
             .await
             .map(Into::into)
             .map_err(|err| match err.sql_err() {
@@ -59,7 +62,7 @@ impl<Conn: ConnectionTrait> UserRepo for SeaOrmUserRepo<'_, Conn> {
     async fn delete_by_id(&self, id: Uuid) -> Result<(), ErrKind<UserByIdNotFound>> {
         use users::Entity;
 
-        match Entity::delete_by_id(id).exec(self.conn).await {
+        match Entity::delete_by_id(id).exec(self.conn.as_ref()).await {
             Ok(result) if result.rows_affected == 0 => {
                 Err(ErrKind::Expected(UserByIdNotFound { id }))
             }

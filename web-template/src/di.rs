@@ -49,20 +49,39 @@ registry! {
 
 #[fragment(pub transactions)]
 registry! {
-    use froodi::{DefaultScope::App, Inject, boxed};
+    use std::sync::Arc;
+    use froodi::{DefaultScope::{App, Request}, Inject, boxed};
+    use sea_orm::DatabaseConnection;
+    use tracing::error;
 
-    use crate::application::db::tx_manager::TxManager;
-    use crate::infra::db::tx_manager::{
-        SeaOrmTxManager,
-        factories::{DefaultUserReaderFactory, DefaultUserRepoFactory, TxManagerFactories},
+    use crate::application::{
+        db::tx_manager::TxManager,
+        user::interfaces::{UserReader, UserRepo},
+    };
+    use crate::infra::db::{
+        readers::user::SeaOrmUserReader,
+        repos::user::SeaOrmUserRepo,
+        tx_manager::{SeaOrmTxManager, TransactionContext},
     };
 
-    scope(App) [
-        provide(|| Ok(TxManagerFactories::new(
-            Box::new(DefaultUserReaderFactory), Box::new(DefaultUserRepoFactory),
-        ))),
-        provide(|Inject(pool), Inject(factories)| async move {
-            Ok(boxed!(SeaOrmTxManager::new(pool, factories); TxManager))
+    provide(App, |Inject(pool): Inject<DatabaseConnection>| async move {
+        Ok(boxed!(SeaOrmUserReader::new(pool); UserReader))
+    }),
+
+    scope(Request) [
+        provide(
+            || async { Ok(TransactionContext::new()) },
+            finalizer = |context: Arc<TransactionContext>| async move {
+                if let Err(err) = context.finalize().await {
+                    error!(%err, "Failed to clean up request transaction");
+                }
+            },
+        ),
+        provide(|Inject(pool), Inject(context)| async move {
+            Ok(boxed!(SeaOrmTxManager::new(pool, context); TxManager))
+        }),
+        provide(|Inject(context): Inject<TransactionContext>| async move {
+            Ok(boxed!(SeaOrmUserRepo::new(context); UserRepo))
         }),
     ],
 }
@@ -76,11 +95,11 @@ registry! {
     };
 
     scope(Request) [
-        provide(|Inject(tx)| async move { Ok(AddUser::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUserById::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUserByUsername::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(GetUsers::new(tx)) }),
-        provide(|Inject(tx)| async move { Ok(DeleteUserById::new(tx)) }),
+        provide(|Inject(tx), Inject(users)| async move { Ok(AddUser::new(tx, users)) }),
+        provide(|Inject(reader)| async move { Ok(GetUserById::new(reader)) }),
+        provide(|Inject(reader)| async move { Ok(GetUserByUsername::new(reader)) }),
+        provide(|Inject(reader)| async move { Ok(GetUsers::new(reader)) }),
+        provide(|Inject(tx), Inject(users)| async move { Ok(DeleteUserById::new(tx, users)) }),
     ],
 }
 

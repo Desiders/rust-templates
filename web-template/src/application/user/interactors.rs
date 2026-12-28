@@ -1,4 +1,4 @@
-use tracing::{info, instrument};
+use tracing::{error, info, instrument};
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -7,7 +7,10 @@ use crate::{
     application::{
         common::{entities::Pagination, interactor::Interactor},
         db::tx_manager::TxManager,
-        user::dtos::CreateUser,
+        user::{
+            dtos::CreateUser,
+            interfaces::{UserReader, UserRepo},
+        },
     },
     domain::{
         common::errors::ErrKind,
@@ -21,51 +24,58 @@ use uuid::Uuid;
 
 pub struct AddUser {
     tx_manager: Arc<Box<dyn TxManager>>,
+    users: Arc<Box<dyn UserRepo>>,
 }
 
 pub struct GetUserById {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUserByUsername {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUsers {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct DeleteUserById {
     tx_manager: Arc<Box<dyn TxManager>>,
+    users: Arc<Box<dyn UserRepo>>,
 }
 
 impl AddUser {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    #[must_use]
+    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>, users: Arc<Box<dyn UserRepo>>) -> Self {
+        Self { tx_manager, users }
     }
 }
 
 impl GetUserById {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    #[must_use]
+    pub const fn new(reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { reader }
     }
 }
 
 impl GetUserByUsername {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    #[must_use]
+    pub const fn new(reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { reader }
     }
 }
 
 impl GetUsers {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    #[must_use]
+    pub const fn new(reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { reader }
     }
 }
 
 impl DeleteUserById {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    #[must_use]
+    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>, users: Arc<Box<dyn UserRepo>>) -> Self {
+        Self { tx_manager, users }
     }
 }
 
@@ -83,20 +93,19 @@ impl Interactor<CreateUser> for AddUser {
             User::validate_username(username).map_err(|err| ErrKind::Expected(err.into()))?;
         }
         let user = User::new(input.id, input.username);
-        let tx_manager = self.tx_manager.begin().await?;
+        let tx = self.tx_manager.begin().await?;
 
-        let user = match {
-            let repo = tx_manager.user_repo();
-            repo.add(user).await
-        } {
+        let user = match self.users.add(user).await {
             Ok(user) => user,
             Err(err) => {
-                tx_manager.rollback().await?;
+                if let Err(rollback) = tx.rollback().await {
+                    error!(%rollback, "Failed to roll back user creation");
+                }
                 return Err(err.map_expected(Into::into));
             }
         };
 
-        tx_manager.commit().await?;
+        tx.commit().await?;
         info!(%user.id, "User saved");
 
         Ok(user)
@@ -109,8 +118,7 @@ impl Interactor<Uuid> for GetUserById {
 
     #[instrument(skip_all)]
     async fn execute(self, id: Uuid) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_id(id).await?;
+        let user = self.reader.get_by_id(id).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -123,8 +131,7 @@ impl Interactor<String> for GetUserByUsername {
 
     #[instrument(skip_all)]
     async fn execute(self, username: String) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_username(username).await?;
+        let user = self.reader.get_by_username(username).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -140,8 +147,7 @@ impl Interactor<GetUsersInput> for GetUsers {
         self,
         GetUsersInput { pagination }: GetUsersInput,
     ) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let users = reader.get_all(pagination).await?;
+        let users = self.reader.get_all(pagination).await?;
         info!(count = %users.len(), "Users received");
 
         Ok(users)
@@ -154,17 +160,16 @@ impl Interactor<Uuid> for DeleteUserById {
 
     #[instrument(skip_all)]
     async fn execute(self, id: Uuid) -> Result<Self::Output, Self::Err> {
-        let tx_manager = self.tx_manager.begin().await?;
+        let tx = self.tx_manager.begin().await?;
 
-        if let Err(err) = {
-            let repo = tx_manager.user_repo();
-            repo.delete_by_id(id).await
-        } {
-            tx_manager.rollback().await?;
+        if let Err(err) = self.users.delete_by_id(id).await {
+            if let Err(rollback) = tx.rollback().await {
+                error!(%rollback, "Failed to roll back user deletion");
+            }
             return Err(err);
         }
 
-        tx_manager.commit().await?;
+        tx.commit().await?;
         info!(%id, "User deleted");
 
         Ok(())
