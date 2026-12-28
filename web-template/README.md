@@ -63,8 +63,8 @@ tx.commit().await?;
 
 The example shows the transaction boundary. In the actual interactors,
 domain errors are mapped to the command error and explicit rollback is awaited.
-If rollback fails, the command logs that failure and preserves the original
-error. Dropping an unfinished handle queues rollback via SeaORM.
+Rollback errors propagate to the caller. Dropping an unfinished handle
+queues rollback via SeaORM.
 
 ### Wiring a repository
 

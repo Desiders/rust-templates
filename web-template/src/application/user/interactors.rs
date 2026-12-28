@@ -1,4 +1,4 @@
-use tracing::{error, info, instrument};
+use tracing::{info, instrument};
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -98,9 +98,7 @@ impl Interactor<CreateUser> for AddUser {
         let user = match self.users.add(user).await {
             Ok(user) => user,
             Err(err) => {
-                if let Err(rollback) = tx.rollback().await {
-                    error!(%rollback, "Failed to roll back user creation");
-                }
+                tx.rollback().await?;
                 return Err(err.map_expected(Into::into));
             }
         };
@@ -163,9 +161,7 @@ impl Interactor<Uuid> for DeleteUserById {
         let tx = self.tx_manager.begin().await?;
 
         if let Err(err) = self.users.delete_by_id(id).await {
-            if let Err(rollback) = tx.rollback().await {
-                error!(%rollback, "Failed to roll back user deletion");
-            }
+            tx.rollback().await?;
             return Err(err);
         }
 
