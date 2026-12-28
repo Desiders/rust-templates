@@ -2,7 +2,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use sea_orm::{
-    DatabaseConnection, DatabaseExecutor, DatabaseTransaction, DbErr, TransactionTrait as _,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, ExecResult,
+    QueryResult, Statement, TransactionTrait as _,
 };
 
 use crate::application::db::{
@@ -10,9 +11,7 @@ use crate::application::db::{
     tx_manager::{ActiveTxManager, TxManager},
 };
 
-#[derive(Default)]
 enum State {
-    #[default]
     Fresh,
     Active(Vec<DatabaseTransaction>),
     Failed(Vec<DatabaseTransaction>),
@@ -20,15 +19,16 @@ enum State {
     Closed,
 }
 
-#[derive(Default)]
 pub struct TransactionContext {
+    pool: Arc<DatabaseConnection>,
     state: Mutex<State>,
 }
 
 impl TransactionContext {
     #[must_use]
-    pub const fn new() -> Self {
+    pub const fn new(pool: Arc<DatabaseConnection>) -> Self {
         Self {
+            pool,
             state: Mutex::new(State::Fresh),
         }
     }
@@ -63,13 +63,13 @@ impl TransactionContext {
         Ok(())
     }
 
-    pub async fn run<T>(
+    async fn with_transaction<T>(
         &self,
-        query: impl AsyncFnOnce(&DatabaseExecutor<'_>) -> Result<T, DbErr>,
+        query: impl AsyncFnOnce(&DatabaseTransaction) -> Result<T, DbErr>,
     ) -> Result<T, DbErr> {
         let stack = self.take()?;
         let tx = stack.last().expect("active transaction");
-        let result = query(&DatabaseExecutor::from(tx)).await;
+        let result = query(tx).await;
         self.restore(if result.is_ok() {
             State::Active(stack)
         } else {
@@ -93,15 +93,41 @@ impl TransactionContext {
     }
 }
 
+#[async_trait]
+impl ConnectionTrait for TransactionContext {
+    fn get_database_backend(&self) -> DbBackend {
+        self.pool.get_database_backend()
+    }
+
+    async fn execute_raw(&self, stmt: Statement) -> Result<ExecResult, DbErr> {
+        self.with_transaction(async |tx| tx.execute_raw(stmt).await)
+            .await
+    }
+
+    async fn execute_unprepared(&self, sql: &str) -> Result<ExecResult, DbErr> {
+        self.with_transaction(async |tx| tx.execute_unprepared(sql).await)
+            .await
+    }
+
+    async fn query_one_raw(&self, stmt: Statement) -> Result<Option<QueryResult>, DbErr> {
+        self.with_transaction(async |tx| tx.query_one_raw(stmt).await)
+            .await
+    }
+
+    async fn query_all_raw(&self, stmt: Statement) -> Result<Vec<QueryResult>, DbErr> {
+        self.with_transaction(async |tx| tx.query_all_raw(stmt).await)
+            .await
+    }
+}
+
 pub struct SeaOrmTxManager {
-    pool: Arc<DatabaseConnection>,
     context: Arc<TransactionContext>,
 }
 
 impl SeaOrmTxManager {
     #[must_use]
-    pub const fn new(pool: Arc<DatabaseConnection>, context: Arc<TransactionContext>) -> Self {
-        Self { pool, context }
+    pub const fn new(context: Arc<TransactionContext>) -> Self {
+        Self { context }
     }
 }
 
@@ -128,7 +154,7 @@ impl TxManager for SeaOrmTxManager {
             depth: 1,
             finished: false,
         };
-        let tx = self.pool.begin().await?;
+        let tx = self.context.pool.begin().await?;
         self.context.restore(State::Active(vec![tx]))?;
         Ok(Box::new(active))
     }

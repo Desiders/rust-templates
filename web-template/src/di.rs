@@ -70,15 +70,15 @@ registry! {
 
     scope(Request) [
         provide(
-            || async { Ok(TransactionContext::new()) },
+            |Inject(pool)| async move { Ok(TransactionContext::new(pool)) },
             finalizer = |context: Arc<TransactionContext>| async move {
                 if let Err(err) = context.finalize().await {
                     error!(%err, "Failed to clean up request transaction");
                 }
             },
         ),
-        provide(|Inject(pool), Inject(context)| async move {
-            Ok(boxed!(SeaOrmTxManager::new(pool, context); TxManager))
+        provide(|Inject(context)| async move {
+            Ok(boxed!(SeaOrmTxManager::new(context); TxManager))
         }),
         provide(|Inject(context): Inject<TransactionContext>| async move {
             Ok(boxed!(SeaOrmUserRepo::new(context); UserRepo))
