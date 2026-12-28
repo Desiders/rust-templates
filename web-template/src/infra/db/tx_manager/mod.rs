@@ -1,5 +1,3 @@
-pub mod factories;
-
 use async_trait::async_trait;
 use sea_orm::{DatabaseConnection, DatabaseTransaction, TransactionTrait as _};
 use std::sync::Arc;
@@ -9,24 +7,31 @@ use crate::application::{
         errors::{BeginError, CommitError, RollbackError},
         tx_manager::{ActiveTxManager, TxManager},
     },
-    user::interfaces::{UserReader, UserRepo},
+    user::interfaces::UserRepo,
 };
-use factories::TxManagerFactories;
+
+pub type UserRepoFactory<Conn> = fn(&Conn) -> Box<dyn UserRepo + '_>;
 
 pub struct SeaOrmTxManager {
     pool: Arc<DatabaseConnection>,
-    factories: Arc<TxManagerFactories>,
+    user_repo_factory: UserRepoFactory<DatabaseTransaction>,
 }
 
 impl SeaOrmTxManager {
-    pub const fn new(pool: Arc<DatabaseConnection>, factories: Arc<TxManagerFactories>) -> Self {
-        Self { pool, factories }
+    pub const fn new(
+        pool: Arc<DatabaseConnection>,
+        user_repo_factory: UserRepoFactory<DatabaseTransaction>,
+    ) -> Self {
+        Self {
+            pool,
+            user_repo_factory,
+        }
     }
 }
 
 pub struct SeaOrmActiveTxManager {
     transaction: DatabaseTransaction,
-    factories: Arc<TxManagerFactories>,
+    user_repo_factory: UserRepoFactory<DatabaseTransaction>,
 }
 
 #[async_trait]
@@ -35,12 +40,8 @@ impl TxManager for SeaOrmTxManager {
         let transaction = self.pool.begin().await?;
         Ok(Box::new(SeaOrmActiveTxManager {
             transaction,
-            factories: self.factories.clone(),
+            user_repo_factory: self.user_repo_factory,
         }))
-    }
-
-    fn user_reader(&self) -> Box<dyn UserReader + '_> {
-        self.factories.user_reader.factory(self.pool.as_ref())
     }
 }
 
@@ -50,7 +51,7 @@ impl ActiveTxManager for SeaOrmActiveTxManager {
         let transaction = self.transaction.begin().await?;
         Ok(Box::new(Self {
             transaction,
-            factories: self.factories.clone(),
+            user_repo_factory: self.user_repo_factory,
         }))
     }
 
@@ -65,6 +66,6 @@ impl ActiveTxManager for SeaOrmActiveTxManager {
     }
 
     fn user_repo(&self) -> Box<dyn UserRepo + '_> {
-        self.factories.user_repo.factory(&self.transaction)
+        (self.user_repo_factory)(&self.transaction)
     }
 }

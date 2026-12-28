@@ -7,7 +7,7 @@ use crate::{
     application::{
         common::{entities::Pagination, interactor::Interactor},
         db::tx_manager::TxManager,
-        user::dtos::CreateUser,
+        user::{dtos::CreateUser, interfaces::UserReader},
     },
     domain::{
         common::errors::ErrKind,
@@ -24,15 +24,15 @@ pub struct AddUser {
 }
 
 pub struct GetUserById {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUserByUsername {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct GetUsers {
-    tx_manager: Arc<Box<dyn TxManager>>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 pub struct DeleteUserById {
@@ -46,20 +46,20 @@ impl AddUser {
 }
 
 impl GetUserById {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
 impl GetUserByUsername {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
 impl GetUsers {
-    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
-        Self { tx_manager }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
@@ -109,8 +109,7 @@ impl Interactor<Uuid> for GetUserById {
 
     #[instrument(skip_all)]
     async fn execute(self, id: Uuid) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_id(id).await?;
+        let user = self.user_reader.get_by_id(id).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -123,8 +122,7 @@ impl Interactor<String> for GetUserByUsername {
 
     #[instrument(skip_all)]
     async fn execute(self, username: String) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_username(username).await?;
+        let user = self.user_reader.get_by_username(username).await?;
         info!(%user.id, "User received");
 
         Ok(user)
@@ -140,8 +138,7 @@ impl Interactor<GetUsersInput> for GetUsers {
         self,
         GetUsersInput { pagination }: GetUsersInput,
     ) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let users = reader.get_all(pagination).await?;
+        let users = self.user_reader.get_all(pagination).await?;
         info!(count = %users.len(), "Users received");
 
         Ok(users)
