@@ -10,15 +10,18 @@ use crate::application::{
     user::interfaces::UserRepo,
 };
 
-pub type UserRepoFactory = fn(&DatabaseTransaction) -> Box<dyn UserRepo + '_>;
+pub type UserRepoFactory<Conn> = fn(&Conn) -> Box<dyn UserRepo + '_>;
 
 pub struct SeaOrmTxManager {
     pool: Arc<DatabaseConnection>,
-    user_repo_factory: UserRepoFactory,
+    user_repo_factory: UserRepoFactory<DatabaseTransaction>,
 }
 
 impl SeaOrmTxManager {
-    pub const fn new(pool: Arc<DatabaseConnection>, user_repo_factory: UserRepoFactory) -> Self {
+    pub const fn new(
+        pool: Arc<DatabaseConnection>,
+        user_repo_factory: UserRepoFactory<DatabaseTransaction>,
+    ) -> Self {
         Self {
             pool,
             user_repo_factory,
@@ -28,7 +31,7 @@ impl SeaOrmTxManager {
 
 pub struct SeaOrmActiveTxManager {
     transaction: DatabaseTransaction,
-    user_repo_factory: UserRepoFactory,
+    user_repo_factory: UserRepoFactory<DatabaseTransaction>,
 }
 
 #[async_trait]
