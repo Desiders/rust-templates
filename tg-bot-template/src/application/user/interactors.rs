@@ -1,7 +1,8 @@
+use std::sync::Arc;
 use tracing::{info, instrument};
 
 use crate::{
-    application::{common::Interactor, db::tx_manager::TxManager},
+    application::{common::Interactor, db::tx_manager::TxManager, user::interfaces::UserReader},
     domain::{
         common::errors::ErrKind,
         user::{
@@ -12,22 +13,22 @@ use crate::{
 };
 
 pub struct SaveUser {
-    tx_manager: Box<dyn TxManager>,
+    tx_manager: Arc<Box<dyn TxManager>>,
 }
 
 pub struct GetCurrentUser {
-    tx_manager: Box<dyn TxManager>,
+    user_reader: Arc<Box<dyn UserReader>>,
 }
 
 impl SaveUser {
-    pub const fn new(tx_manager: Box<dyn TxManager>) -> Self {
+    pub const fn new(tx_manager: Arc<Box<dyn TxManager>>) -> Self {
         Self { tx_manager }
     }
 }
 
 impl GetCurrentUser {
-    pub const fn new(tx_manager: Box<dyn TxManager>) -> Self {
-        Self { tx_manager }
+    pub const fn new(user_reader: Arc<Box<dyn UserReader>>) -> Self {
+        Self { user_reader }
     }
 }
 
@@ -64,8 +65,7 @@ impl Interactor<i64> for &GetCurrentUser {
 
     #[instrument(skip_all)]
     async fn execute(self, tg_id: i64) -> Result<Self::Output, Self::Err> {
-        let reader = self.tx_manager.user_reader();
-        let user = reader.get_by_tg_id(tg_id).await?;
+        let user = self.user_reader.get_by_tg_id(tg_id).await?;
         info!(tg_id = user.tg_id, "Current user received");
 
         Ok(user)
